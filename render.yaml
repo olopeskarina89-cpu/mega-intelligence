@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: mega-intelligence
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: mega-data
+      mountPath: /app/data
+      sizeGB: 1
