@@ -239,6 +239,69 @@ def optimize(req: OptimizeRequest):
         keys.add(tuple(best))
     return {"games": chosen, "method": "diversificação por baixa sobreposição", "warning": "Diversificar reduz repetição entre seus próprios jogos; não prevê o sorteio."}
 
+class LabRequest(BaseModel):
+    simulations: int = Field(default=10000, ge=1000, le=50000)
+    window: int = Field(default=100, ge=30, le=500)
+
+@app.post("/api/lab")
+def advanced_lab(req: LabRequest):
+    """Monte Carlo descritivo e backtest temporal sem vazamento de dados."""
+    draws_asc = list(reversed(get_draws()))
+    if len(draws_asc) < req.window + 20:
+        raise HTTPException(400, f"Histórico insuficiente. Importe ao menos {req.window + 20} concursos.")
+    rng = random.Random()
+    sim_sums, sim_even = [], {i: 0 for i in range(7)}
+    for _ in range(req.simulations):
+        game = rng.sample(range(1, 61), 6)
+        sim_sums.append(sum(game))
+        sim_even[sum(n % 2 == 0 for n in game)] += 1
+    observed_sums = [sum(d["numbers"]) for d in draws_asc]
+    observed_even = [sum(n % 2 == 0 for n in d["numbers"]) for d in draws_asc]
+    hits, random_hits, evaluated = [], [], 0
+    hit_distribution = {str(i): 0 for i in range(7)}
+    # Each forecast uses only the immediately preceding window of contests.
+    for idx in range(req.window, len(draws_asc)):
+        prior = draws_asc[idx-req.window:idx]
+        freq = [0] * 61
+        for item in prior:
+            for n in item["numbers"]:
+                freq[n] += 1
+        prediction = set(sorted(range(1, 61), key=lambda n: (-freq[n], n))[:6])
+        actual = set(draws_asc[idx]["numbers"])
+        h = len(prediction & actual)
+        hits.append(h); hit_distribution[str(h)] += 1
+        random_hits.append(len(set(rng.sample(range(1, 61), 6)) & actual))
+        evaluated += 1
+    def mean(values):
+        return round(statistics.mean(values), 4) if values else None
+    pair_counts, triple_counts = {}, {}
+    for d in draws_asc:
+        nums = sorted(d["numbers"])
+        for i in range(6):
+            for j in range(i+1, 6):
+                key = f"{nums[i]:02d}-{nums[j]:02d}"
+                pair_counts[key] = pair_counts.get(key, 0) + 1
+                for k in range(j+1, 6):
+                    tkey = f"{nums[i]:02d}-{nums[j]:02d}-{nums[k]:02d}"
+                    triple_counts[tkey] = triple_counts.get(tkey, 0) + 1
+    return {
+        "draws_used": len(draws_asc), "simulations": req.simulations, "window": req.window,
+        "monte_carlo": {
+            "simulated_sum_mean": mean(sim_sums), "observed_sum_mean": mean(observed_sums),
+            "simulated_even_count": {str(k): round(v/req.simulations, 4) for k,v in sim_even.items()},
+            "observed_even_count": {str(k): round(observed_even.count(k)/len(observed_even), 4) for k in range(7)},
+            "note": "Simulações descrevem o comportamento esperado de sorteios aleatórios; não identificam dezenas futuras."
+        },
+        "backtest": {
+            "evaluated_contests": evaluated, "frequency_top6_average_hits": mean(hits),
+            "random_baseline_average_hits": mean(random_hits), "theoretical_random_average_hits": 0.6,
+            "hit_distribution": hit_distribution,
+            "note": "Previsões históricas foram calculadas apenas com concursos anteriores. Diferenças pequenas podem ser ruído amostral."
+        },
+        "top_pairs": [{"pair":k,"count":v} for k,v in sorted(pair_counts.items(),key=lambda x:(-x[1],x[0]))[:15]],
+        "top_triplets": [{"triple":k,"count":v} for k,v in sorted(triple_counts.items(),key=lambda x:(-x[1],x[0]))[:10]]
+    }
+
 @app.get("/")
 def home():
     return FileResponse(BASE / "static" / "index.html")
