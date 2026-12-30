@@ -14,6 +14,7 @@ BASE = Path(__file__).resolve().parent.parent
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(BASE / "data" / "mega.db")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 CAIXA_URL = "https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena"
+HISTORY_CSV_URL = "https://www.lotover.com.br/mega-sena/resultados/excel/resultados-mega-sena-todos.csv"
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; MegaIntelligence/1.0)", "Accept": "application/json, text/plain, */*", "Referer": "https://loterias.caixa.gov.br/"}
 app = FastAPI(title="Mega Intelligence API", version="1.0.0", description="Análise estatística recreativa da Mega-Sena. Não prevê sorteios.")
 scheduler = BackgroundScheduler(timezone="America/Sao_Paulo")
@@ -127,31 +128,67 @@ async def sync():
     except Exception as exc:
         raise HTTPException(502, f"Não foi possível consultar a fonte da Caixa agora: {str(exc)[:250]}")
 
+def import_csv_text(raw: str, source: str):
+    sample = raw[:8192]
+    delimiter = ";" if sample.count(";") > sample.count(",") else ","
+    reader = csv.DictReader(io.StringIO(raw), delimiter=delimiter)
+    if not reader.fieldnames:
+        raise ValueError("CSV sem cabeçalho reconhecível.")
+    headers = {str(k).strip().lower(): k for k in reader.fieldnames if k}
+    contest_key = next((headers[k] for k in ("concurso", "concurso nº", "numero", "número") if k in headers), None)
+    date_key = next((headers[k] for k in ("data", "data do sorteio", "data_apuracao", "data apuração") if k in headers), None)
+    number_keys = []
+    for normalized, original in headers.items():
+        if any(token in normalized for token in ("bola", "dezena")) or normalized.strip() in {f"d{i}" for i in range(1, 7)}:
+            number_keys.append(original)
+    if not contest_key or len(number_keys) < 6:
+        raise ValueError("Cabeçalhos não reconhecidos. Esperado: Concurso, Data e Bola1 a Bola6 (ou Dezenas).")
+    inserted = 0
+    for row in reader:
+        try:
+            contest = int(str(row.get(contest_key, "")).strip())
+            date = str(row.get(date_key, "")).strip() if date_key else ""
+            values = []
+            for key in number_keys:
+                value = str(row.get(key, "")).strip()
+                if value:
+                    n = int(float(value.replace(",", ".")))
+                    if 1 <= n <= 60:
+                        values.append(n)
+            values = sorted(set(values))
+            if len(values) != 6:
+                continue
+            save_draw(contest, date, values, source)
+            inserted += 1
+        except (ValueError, TypeError):
+            continue
+    return inserted
+
+@app.post("/api/import-history")
+async def import_history():
+    try:
+        async with httpx.AsyncClient(timeout=45, headers=HEADERS, follow_redirects=True) as client:
+            response = await client.get(HISTORY_CSV_URL)
+            response.raise_for_status()
+        raw = response.content.decode("utf-8-sig", errors="replace")
+        imported = import_csv_text(raw, "Histórico CSV remoto")
+        if imported == 0:
+            raise ValueError("O arquivo foi baixado, mas nenhuma linha válida foi reconhecida.")
+        log_sync("success", f"Histórico remoto: {imported} concursos processados.")
+        return {"ok": True, "imported": imported, "total": count_draws(), "source": "LotoVer"}
+    except Exception as exc:
+        log_sync("error", f"Falha ao importar histórico remoto: {str(exc)[:400]}")
+        raise HTTPException(502, f"Não foi possível conectar ao histórico CSV: {str(exc)[:250]}")
+
 @app.post("/api/import-csv")
 async def import_csv(file: UploadFile = File(...)):
     if not file.filename.lower().endswith((".csv", ".txt")):
         raise HTTPException(400, "Envie um arquivo CSV.")
     raw = (await file.read()).decode("utf-8-sig", errors="replace")
-    reader = csv.DictReader(io.StringIO(raw), delimiter=";" if raw.count(";") > raw.count(",") else ",")
-    inserted = 0
-    for row in reader:
-        lowered = {str(k).strip().lower(): (v or "").strip() for k, v in row.items()}
-        contest = next((lowered[k] for k in ("concurso", "concurso nº", "numero", "número") if k in lowered), None)
-        date = next((lowered[k] for k in ("data", "data do sorteio", "data_apuracao") if k in lowered), "")
-        vals = []
-        for key, value in lowered.items():
-            if any(x in key for x in ("bola", "dezena", "d1", "d2", "d3", "d4", "d5", "d6")):
-                try:
-                    n = int(value)
-                    if 1 <= n <= 60: vals.append(n)
-                except Exception:
-                    pass
-        if contest and len(set(vals)) >= 6:
-            try:
-                save_draw(int(contest), date, sorted(set(vals))[:6], "CSV importado")
-                inserted += 1
-            except Exception:
-                continue
+    try:
+        inserted = import_csv_text(raw, "CSV importado")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     return {"imported": inserted, "total": count_draws()}
 
 @app.get("/api/stats")
