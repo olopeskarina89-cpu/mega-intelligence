@@ -205,7 +205,47 @@ def stats():
             if last_seen[n] is None: last_seen[n] = idx
     return {"draw_count": len(all_draws), "frequency": [{"number": n, "count": freq[n], "last_seen_draws_ago": last_seen[n]} for n in range(1, 61)], "parity": parity, "average_sum": round(statistics.mean(sums), 2) if sums else None, "latest": all_draws[0] if all_draws else None, "note": "Frequências históricas descrevem o passado; não tornam dezenas mais prováveis."}
 
-def make_game(rng: random.Random, mode: str):
+def historical_weights(draws: list[dict[str, Any]]):
+    """Pontuação heurística baseada somente nos concursos armazenados."""
+    if not draws:
+        raise HTTPException(400, "Importe o histórico de concursos antes de usar o modo baseado no histórico.")
+    all_freq = [0] * 61
+    recent_freq = [0] * 61
+    for draw in draws:
+        for n in draw["numbers"]:
+            all_freq[n] += 1
+    recent = draws[:min(100, len(draws))]
+    for draw in recent:
+        for n in draw["numbers"]:
+            recent_freq[n] += 1
+    all_max = max(all_freq[1:]) or 1
+    recent_max = max(recent_freq[1:]) or 1
+    weights = {}
+    for n in range(1, 61):
+        # Combina recorrência global e recorrência recente; piso evita excluir dezenas.
+        global_score = all_freq[n] / all_max
+        recent_score = recent_freq[n] / recent_max
+        weights[n] = 0.55 * global_score + 0.45 * recent_score + 0.05
+    return weights, all_freq, recent_freq
+
+def weighted_game(rng: random.Random, weights: dict[int, float]):
+    remaining = list(range(1, 61))
+    chosen = []
+    for _ in range(6):
+        total = sum(weights[n] for n in remaining)
+        pick = rng.random() * total
+        cumulative = 0.0
+        for n in remaining:
+            cumulative += weights[n]
+            if cumulative >= pick:
+                chosen.append(n)
+                remaining.remove(n)
+                break
+    return sorted(chosen)
+
+def make_game(rng: random.Random, mode: str, weights: dict[int, float] | None = None):
+    if mode == "historical" and weights:
+        return weighted_game(rng, weights)
     if mode == "balanced":
         for _ in range(1000):
             game = sorted(rng.sample(range(1, 61), 6))
@@ -216,12 +256,21 @@ def make_game(rng: random.Random, mode: str):
 @app.post("/api/generate")
 def generate(req: GenerateRequest):
     rng, games, seen = random.Random(req.seed), [], set()
+    weights = None
+    if req.mode == "historical":
+        weights, _, _ = historical_weights(get_draws())
     while len(games) < req.count:
-        game = make_game(rng, req.mode)
+        game = make_game(rng, req.mode, weights)
         if tuple(game) not in seen:
             seen.add(tuple(game))
             games.append(game)
-    return {"games": games, "mode": req.mode, "warning": "Todas as combinações simples têm a mesma probabilidade em um sorteio justo."}
+    return {
+        "games": games,
+        "mode": req.mode,
+        "method": "amostragem ponderada por frequência histórica global (55%) e últimos 100 concursos (45%)" if weights else req.mode,
+        "history_draws": count_draws() if weights else None,
+        "warning": "Este modo pondera dezenas que apareceram mais no histórico; isso é apenas uma heurística descritiva e não aumenta a probabilidade matemática da combinação em um sorteio justo."
+    }
 
 @app.post("/api/optimize")
 def optimize(req: OptimizeRequest):
